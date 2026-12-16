@@ -97,6 +97,11 @@ from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     prepare_fp8_layer_for_marlin,
     prepare_moe_fp8_layer_for_marlin,
 )
+from sglang.srt.layers.quantization.mxfp8_block128_gfx942 import (
+    block128_fnuz_linear,
+    convert_layer_to_block128_fnuz,
+    use_block128_for_ue8m0_block32,
+)
 from sglang.srt.layers.quantization.mxfp8_block_convert import (
     mxfp8_block_convert_required,
 )
@@ -648,6 +653,14 @@ class Fp8LinearMethod(LinearMethodBase):
             self.w8a8_mxfp8_linear = dispatch_block_fp8_mxfp8_linear(
                 self.mxfp8_dense_backend
             )
+        self.block128_from_block32 = (
+            self.block_quant
+            and not self.use_mxfp8
+            and not self.block_fp8_as_mxfp8
+            and use_block128_for_ue8m0_block32(
+                self.weight_block_size, getattr(self.quant_config, "scale_fmt", None)
+            )
+        )
         self.is_checkpoint_fp8_serialized = (
             self.quant_config.is_checkpoint_fp8_serialized
         )
@@ -833,6 +846,12 @@ class Fp8LinearMethod(LinearMethodBase):
         layer.small_m_w8a16 = False
         if self.use_npu_block_fp8:
             # G-B consumes checkpoint-layout E4M3 weights and FP32 scales.
+            return
+        if (
+            self.block128_from_block32
+            and not getattr(layer, "keep_plain_weight_layout", False)
+            and convert_layer_to_block128_fnuz(layer)
+        ):
             return
         use_deepgemm_runner = (
             getattr(self.w8a8_block_fp8_linear, "func", self.w8a8_block_fp8_linear)
@@ -1613,6 +1632,9 @@ class Fp8LinearMethod(LinearMethodBase):
                     weight_scale=layer.weight_scale_inv,
                     bias=bias,
                 )
+
+            if getattr(layer, "block128_fnuz", False):
+                return block128_fnuz_linear(layer, x, bias)
 
             if use_intel_amx_backend(layer):
                 return torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
