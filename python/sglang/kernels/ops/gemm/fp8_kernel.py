@@ -48,7 +48,8 @@ def deep_gemm_mxfp8_fp8_bf16_nt(
     deep_gemm_wrapper.gemm_nt_mxfp8_f8f8bf16((A, As), (B, Bs), C)
 
 
-@triton.jit
+# A specialized M == 1 trips an AMD Triton pointer-canonicalization assert on gfx942.
+@triton.jit(do_not_specialize=["M"])
 def _w8a8_block_fp8_matmul(
     # Pointers to inputs and output
     A,
@@ -266,7 +267,7 @@ def _w8a8_block_fp8_matmul_hopper(
 
 @triton.jit
 def _reduce_block_fp8_split_k(
-    Parts, Out, ELEMENTS: tl.constexpr, SPLITS: tl.constexpr, BLOCK: tl.constexpr
+    Parts, Out, ELEMENTS, SPLITS: tl.constexpr, BLOCK: tl.constexpr
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     splits = tl.arange(0, SPLITS)
@@ -662,7 +663,8 @@ def w8a8_block_fp8_matmul_triton(
 
     # Split-K accumulates K in SPLIT_K separate fp32 partials, so its results
     # do not match the single-accumulator kernels bit-for-bit.
-    hopper_tuned = get_platform().is_sm90 and (
+    platform = get_platform()
+    hopper_tuned = (platform.is_sm90 or platform.is_hip) and (
         config.get("SWAP_AB", False) or config.get("SPLIT_K", 1) > 1
     )
     if hopper_tuned:

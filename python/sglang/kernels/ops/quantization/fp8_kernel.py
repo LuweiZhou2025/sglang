@@ -407,6 +407,41 @@ def _per_token_group_quant_8bit_colmajor(
     tl.store(y_s_ptr, y_s)
 
 
+@triton.jit
+def _per_token_group_quant_8bit_tiles(
+    y_ptr,
+    y_q_ptr,
+    y_s_ptr,
+    M,
+    K,
+    stride_s_m,
+    stride_s_g,
+    eps,
+    bit8_min,
+    bit8_max,
+    GROUP: tl.constexpr,
+    ROWS: tl.constexpr,
+    GROUPS: tl.constexpr,
+    SCALE_UE8M0: tl.constexpr,
+):
+    # One program quantizes ROWS x GROUPS groups; one group per program is
+    # launch-bound for small groups (e.g. 1x32 MXFP8).
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    groups = tl.program_id(1) * GROUPS + tl.arange(0, GROUPS)
+    cols = groups[:, None] * GROUP + tl.arange(0, GROUP)[None, :]
+    offs = rows.to(tl.int64)[:, None, None] * K + cols[None, :, :]
+    mask = (rows[:, None, None] < M) & (cols[None, :, :] < K)
+    y = tl.load(y_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    y_s = tl.maximum(tl.max(tl.abs(y), axis=2), eps) / bit8_max
+    if SCALE_UE8M0:
+        y_s = tl.exp2(tl.ceil(tl.log2(y_s)))
+    y_q = tl.clamp(y / y_s[:, :, None], bit8_min, bit8_max)
+    tl.store(y_q_ptr + offs, y_q.to(y_q_ptr.dtype.element_ty), mask=mask)
+    s_mask = (rows[:, None] < M) & (groups[None, :] < K // GROUP)
+    s_offs = rows.to(tl.int64)[:, None] * stride_s_m + groups[None, :] * stride_s_g
+    tl.store(y_s_ptr + s_offs, y_s, mask=s_mask)
+
+
 def _per_token_group_quant_8bit_raw(
     x: torch.Tensor,
     group_size: int,
@@ -650,6 +685,37 @@ def _run_per_token_group_quant_8bit_kernel(
             scale_ue8m0=scale_ue8m0,
             fuse_silu_and_mul=fuse_silu_and_mul,
             masked_m=masked_m,
+        )
+        return
+
+    if _is_hip:
+        # per_token_group_quant is CUDA-only JIT; ROCm takes the Triton kernel
+        # and its device FP8 range (224 on gfx94x e4m3fnuz).
+        assert x.dim() == 2 and x.is_contiguous()
+        assert not fuse_silu_and_mul and masked_m is None
+        assert group_size & (group_size - 1) == 0
+        m, k = x.shape
+        q_max = fp8_max if x_q.dtype == fp8_dtype else 127.0
+        rows, cols = (4, 1024) if k >= 2048 else (8, 256)
+        groups = max(cols // group_size, 1)
+        grid = (triton.cdiv(m, rows), triton.cdiv(k // group_size, groups))
+        _per_token_group_quant_8bit_tiles[grid](
+            x,
+            x_q,
+            x_s,
+            m,
+            k,
+            x_s.stride(0),
+            x_s.stride(1),
+            eps,
+            -q_max,
+            q_max,
+            GROUP=group_size,
+            ROWS=rows,
+            GROUPS=groups,
+            SCALE_UE8M0=scale_ue8m0,
+            num_warps=4,
+            num_stages=1,
         )
         return
 

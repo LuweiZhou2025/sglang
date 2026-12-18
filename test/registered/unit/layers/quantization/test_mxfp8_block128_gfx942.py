@@ -198,6 +198,45 @@ class TestGfx942Block32ToBlock128(CustomTestCase):
         self.assertFalse(getattr(layer, "block128_fnuz", False))
         self.assertEqual(tuple(layer.weight_scale_inv.shape), (8, 16))
 
+    def test_triton_block32_baseline(self):
+        # The previous MXFP8 path (--fp8-gemm-backend triton): 1x32 UE8M0 act quant
+        # and the tuned Triton GEMM (split-K at small M) on FNUZ bytes, scale x2.
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            fp8_max,
+            sglang_per_token_group_quant_fp8,
+        )
+        from sglang.srt.layers.quantization.fp8_utils import (
+            triton_w8a8_block_fp8_linear,
+        )
+
+        for m, k in ((1, 5120), (33, 576), (300, 288)):
+            x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+            xq, xs = sglang_per_token_group_quant_fp8(x, 32, scale_ue8m0=True)
+            g = x.float().view(m, k // 32, 32)
+            s = g.abs().amax(-1).clamp(min=1e-10) / fp8_max
+            s = torch.exp2(torch.ceil(torch.log2(s)))
+            q = (g / s[..., None]).clamp(-fp8_max, fp8_max).to(xq.dtype).view(m, k)
+            torch.testing.assert_close(xs, s, rtol=0, atol=0)
+            torch.testing.assert_close(
+                xq.view(torch.uint8), q.view(torch.uint8), rtol=0, atol=0
+            )
+        n, k = 1792, 5120
+        q, scale, exact = _checkpoint_block32(n, k)
+        q_fnuz = q.view(torch.uint8).clone()
+        q_fnuz[q_fnuz == 0x80] = 0
+        for m in (1, 64, 1000):
+            x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+            out = triton_w8a8_block_fp8_linear(
+                x,
+                q_fnuz.view(torch.float8_e4m3fnuz),
+                [32, 32],
+                scale * 2,
+                act_scale_ue8m0=True,
+            )
+            full = x.double() @ exact.double().T
+            rel = float((out.double() - full).norm() / full.norm())
+            self.assertLess(rel, 0.05, f"m={m}")
+
 
 if __name__ == "__main__":
     unittest.main()
