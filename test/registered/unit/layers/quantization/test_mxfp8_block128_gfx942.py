@@ -131,7 +131,7 @@ class TestGfx942Block32ToBlock128(CustomTestCase):
                 for min_m in (1, 1 << 30):
                     with mock.patch.object(
                         block128, "_flydsl_min_m", return_value=min_m
-                    ):
+                    ), mock.patch.object(block128, "_a16w8_max_m", return_value=0):
                         outs.append(layer.quant_method.apply(layer, x))
                 out = outs[0]
                 self.assertEqual(out.dtype, torch.bfloat16)
@@ -158,6 +158,33 @@ class TestGfx942Block32ToBlock128(CustomTestCase):
         w[:, :k] = exact.double()
         q = (w / s).to(torch.float8_e4m3fnuz)
         return q.double() * s
+
+    def test_a16w8_small_m(self):
+        # Up to the A16W8 M limit the BF16 activations meet the converted weight
+        # unquantized; one row past it takes the FP8 path unchanged.
+        if block128._a16w8_gemm() is None:
+            self.skipTest("aiter without the FlyDSL A16W8 GEMM")
+        max_m = 64
+        for n, k in ((1792, 5120), (5120, 576), (576, 288)):
+            layer, exact = self._build_layer(n, k)
+            kp = -(-k // 128) * 128
+            w_ref = self._converted_reference(layer, exact, kp)[:, :k]
+            with mock.patch.object(block128, "_a16w8_max_m", return_value=max_m):
+                for m in (1, 33, max_m):
+                    x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+                    out = layer.quant_method.apply(layer, x)
+                    self.assertEqual(out.dtype, torch.bfloat16)
+                    self.assertEqual(tuple(out.shape), (m, n))
+                    ref = x.double() @ w_ref.T
+                    self.assertLess(_calc_diff(out, ref), 1e-5, f"{n}x{k} m={m}")
+                    full = x.double() @ exact.double().T
+                    rel = float((out.double() - full).norm() / full.norm())
+                    self.assertLess(rel, 0.01, f"{n}x{k} m={m}")
+                x = torch.randn((max_m + 1, k), device="cuda", dtype=torch.bfloat16)
+                out = layer.quant_method.apply(layer, x)
+            with mock.patch.object(block128, "_a16w8_max_m", return_value=0):
+                fp8 = layer.quant_method.apply(layer, x)
+            self.assertTrue(torch.equal(out, fp8), f"{n}x{k} m={max_m + 1}")
 
     def test_disabled_keeps_block32(self):
         with mock.patch.object(

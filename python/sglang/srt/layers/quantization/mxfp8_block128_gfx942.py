@@ -17,7 +17,10 @@ nothing overflows. On DeepSeek-V4.1-Flash this changes GEMM outputs by <= 3.9e-6
 The GEMM is the gfx942 FlyDSL a8w8 blockscale kernel (aiter PR #8765, 2x4-LDS pf1)
 on a (16, 16)-preshuffled weight, with 1x128 FP32-scale (amax / 240) FNUZ activations.
 Its 256x256 tile under-fills the GPU at decode-sized M, which takes aiter's
-bpreshuffle blockscale GEMM on the same operands instead.
+bpreshuffle blockscale GEMM on the same operands instead. Up to
+SGLANG_GFX942_MXFP8_BLOCK128_A16W8_MAX_M rows, aiter's FlyDSL A16W8 GEMM reads the
+same weight with the BF16 activations as they are: no activation quantization, and
+the weight read at close to the memory bound.
 """
 
 from __future__ import annotations
@@ -72,6 +75,24 @@ def _quant_1x128():
 @lru_cache(maxsize=1)
 def _flydsl_min_m() -> int:
     return envs.SGLANG_GFX942_MXFP8_BLOCK128_FLYDSL_MIN_M.get()
+
+
+@lru_cache(maxsize=1)
+def _a16w8_gemm():
+    """aiter's FlyDSL A16W8 blockscale GEMM (BF16 activations) or None."""
+    try:
+        from aiter.ops.flydsl.gemm_a16w8_blockscale import run_gemm_a16w8_blockscale
+    except ImportError as exc:
+        logger.warning("gfx942 FlyDSL A16W8 blockscale GEMM unavailable: %s", exc)
+        return None
+    return run_gemm_a16w8_blockscale
+
+
+@lru_cache(maxsize=1)
+def _a16w8_max_m() -> int:
+    if _a16w8_gemm() is None:
+        return 0
+    return envs.SGLANG_GFX942_MXFP8_BLOCK128_A16W8_MAX_M.get()
 
 
 def use_block128_for_ue8m0_block32(
@@ -171,10 +192,11 @@ def convert_layer_to_block128_fnuz(layer: torch.nn.Module) -> bool:
 def _log_conversion(n: int, k: int, kp: int) -> None:
     logger.info(
         "gfx942: UE8M0 32x32 FP8 linear N=%d K=%d -> 128x128 FNUZ blocks%s "
-        "(FlyDSL blockscale GEMM)",
+        "(FlyDSL blockscale GEMM; A16W8 up to M=%d)",
         n,
         k,
         f", K padded to {kp}" if kp != k else "",
+        _a16w8_max_m(),
     )
 
 
@@ -198,6 +220,21 @@ def block128_fnuz_linear(
     out_shape = (*x.shape[:-1], n)
     if m == 0:
         return x.new_empty(out_shape)
+    if (
+        m <= _a16w8_max_m()
+        and x2d.dtype == torch.bfloat16
+        and getattr(layer, "block128_fnuz_a16w8", True)
+    ):
+        try:
+            out = _a16w8_gemm()(x2d, weight, w_scale)
+        except ValueError as exc:
+            # Raised before any launch: this shape has no A16W8 configuration.
+            logger.warning("A16W8 GEMM skipped for N=%d K=%d: %s", n, x2d.shape[1], exc)
+            layer.block128_fnuz_a16w8 = False
+        else:
+            if bias is not None:
+                out += bias
+            return out.view(out_shape)
     k_pad = layer.block128_fnuz_k_pad
     if k_pad:
         x2d = F.pad(x2d, (0, k_pad))

@@ -1364,6 +1364,9 @@ class Envs:
     # Smallest M served by that FlyDSL kernel; smaller M (decode) takes aiter's
     # bpreshuffle blockscale GEMM on the same operands.
     SGLANG_GFX942_MXFP8_BLOCK128_FLYDSL_MIN_M = EnvInt(8192)
+    # Largest M served by aiter's FlyDSL A16W8 GEMM on those weights (BF16
+    # activations, no activation quant); 0 disables it.
+    SGLANG_GFX942_MXFP8_BLOCK128_A16W8_MAX_M = EnvInt(64)
 
     # DSV4 Aiter flags
     SGLANG_OPT_USE_AITER_SILU_MUL = EnvBool(False)
