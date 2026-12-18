@@ -1359,14 +1359,8 @@ class Envs:
     # Run gfx942 block-FP8 linears with the AITER CK blockscale GEMM instead of Triton.
     SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK = EnvBool(True)
     # gfx942: convert UE8M0 32x32-block FP8 linears (DeepSeek-V4.1) at load to
-    # power-of-two 128x128 blocks for the FlyDSL blockscale GEMM (aiter PR #8765).
+    # power-of-two 128x128 blocks for aiter's gemm_a16w8_blockscale_bpreshuffle.
     SGLANG_GFX942_MXFP8_BLOCK128 = EnvBool(True)
-    # Smallest M served by that FlyDSL kernel; smaller M (decode) takes aiter's
-    # bpreshuffle blockscale GEMM on the same operands.
-    SGLANG_GFX942_MXFP8_BLOCK128_FLYDSL_MIN_M = EnvInt(8192)
-    # Largest M served by aiter's FlyDSL A16W8 GEMM on those weights (BF16
-    # activations, no activation quant); 0 disables it.
-    SGLANG_GFX942_MXFP8_BLOCK128_A16W8_MAX_M = EnvInt(64)
 
     # DSV4 Aiter flags
     SGLANG_OPT_USE_AITER_SILU_MUL = EnvBool(False)
